@@ -37,18 +37,22 @@ enum OpencodeSessionTable {
     static let modernTable = "session_v2"
 
     /// 主库合并查询：`session` 全量 + `session_v2` 的独有会话。
-    /// 旧版 opencode 没有 `session_v2` 时该查询会报错，调用方需回退到 `legacyOnlySource`。
+    ///
+    /// **不带外层括号**：SQLite 不接受 `(查询) UNION ALL (查询)` 这种各部件自带括号的复合写法，
+    /// 会把括号内当成完整子查询而报 `near "UNION": syntax error`。
+    /// 本片段整体作为一条复合查询使用，由 `source(hasDeveco:hasModernTable:alias:)`
+    /// 在最外层统一包裹一次括号。
     static var mergedSource: String {
         """
-        (SELECT \(columns) FROM main.session
+        SELECT \(columns) FROM main.session
          UNION ALL
          SELECT \(columns) FROM main.session_v2
-         WHERE id NOT IN (SELECT id FROM main.session))
+         WHERE id NOT IN (SELECT id FROM main.session)
         """
     }
 
     /// 旧版兜底：只读 `session` 表
-    static let legacyOnlySource = "main.session"
+    static let legacyOnlySource = "SELECT \(columns) FROM main.session"
 
     /// 判定主库是否存在 `session_v2` 表（只读，不抛错）
     static func modernTableExists(_ db: OpaquePointer?) -> Bool {
@@ -74,15 +78,17 @@ enum OpencodeSessionTable {
         return sqlite3_column_int(stmt, 0) > 0
     }
 
-    /// 构造带 deveco.db 合并的会话来源别名（`AS <alias>`）。
-    /// - Parameters:
-    ///   - hasDeveco: 是否已成功 ATTACH deveco.db
-    ///   - hasModernTable: 主库是否存在 `session_v2`
+    /// 构造会话来源别名（`AS <alias>`），仅在**最外层**包裹一次括号。
+    ///
+    /// SQLite 语法限制：`(A UNION ALL B)` 合法，但 `(A) UNION ALL (B)` 非法。
+    /// 因此内部片段（`mergedSource` / `legacyOnlySource`）一律不带括号，
+    /// 由这里统一包裹，避免生成 `((...) UNION ALL ...)` 这类结构导致
+    /// `near "UNION": syntax error`。
     static func source(hasDeveco: Bool, hasModernTable: Bool, alias: String) -> String {
-        let core = hasModernTable ? mergedSource : legacyOnlySource
-        if hasDeveco {
-            return "(\(core) UNION ALL SELECT \(columns) FROM deveco.session) AS \(alias)"
-        }
-        return "(\(core)) AS \(alias)"
+        let primary = hasModernTable ? mergedSource : legacyOnlySource
+        let combined = hasDeveco
+            ? "\(primary) UNION ALL SELECT \(columns) FROM deveco.session"
+            : primary
+        return "(\(combined)) AS \(alias)"
     }
 }
