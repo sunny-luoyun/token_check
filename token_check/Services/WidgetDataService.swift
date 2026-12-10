@@ -678,11 +678,15 @@ final class WidgetDataService {
     }
 
     private var hasDeveco = false
+    /// 主库是否存在新版会话表 `session_v2`（旧版 opencode 无此表）
+    private var hasSessionV2 = false
 
     private func openDB() -> OpaquePointer? {
         var db: OpaquePointer?
         guard sqlite3_open_v2(AppDatabase.opencodePath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, db != nil else { return nil }
         sqlite3_busy_timeout(db, 5000)
+
+        hasSessionV2 = OpencodeSessionTable.modernTableExists(db)
 
         hasDeveco = false
         if AppDatabase.devecoExists {
@@ -696,12 +700,8 @@ final class WidgetDataService {
         return db
     }
 
-    private let sessionCols = "id, project_id, parent_id, slug, directory, title, version, share_url, summary_additions, summary_deletions, summary_files, summary_diffs, revert, permission, time_created, time_updated, time_compacting, time_archived, workspace_id, path, agent, model, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, metadata"
-
     private var sessionSource: String {
-        hasDeveco
-            ? "(SELECT \(sessionCols) FROM main.session UNION ALL SELECT \(sessionCols) FROM deveco.session) AS session"
-            : "session"
+        OpencodeSessionTable.source(hasDeveco: hasDeveco, hasModernTable: hasSessionV2, alias: "session")
     }
 
     private var messageSource: String {

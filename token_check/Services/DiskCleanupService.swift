@@ -23,9 +23,17 @@ final class DiskCleanupService {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 5000)
 
+        // 新版 opencode 会话/消息迁到 session_v2 / session_message 且停写旧表，
+        // 统计与清理都必须覆盖两套表，否则会显示过期计数、漏清新版数据
+        let hasV2 = OpencodeSessionTable.modernTableExists(db)
+        let hasMsg = OpencodeSessionTable.sessionMessageTableExists(db)
+
         let ocSessions = try scalarInt(db, "SELECT COUNT(*) FROM session")
+            + (hasV2 ? (try scalarInt(db, "SELECT COUNT(*) FROM session_v2")) : 0)
         let ocMessages = try scalarInt(db, "SELECT COUNT(*) FROM message")
+            + (hasMsg ? (try scalarInt(db, "SELECT COUNT(*) FROM session_message")) : 0)
         let ocParts    = try scalarInt(db, "SELECT COUNT(*) FROM part")
+            + (hasMsg ? (try scalarInt(db, "SELECT COUNT(*) FROM session_part")) : 0)
         let ocEvents   = try scalarInt(db, "SELECT COUNT(*) FROM event")
 
         var dcSessions = 0, dcMessages = 0, dcParts = 0, dcEvents = 0
@@ -64,6 +72,11 @@ final class DiskCleanupService {
         sqlite3_busy_timeout(db, 30_000)
 
         try exec(db, "DELETE FROM message")
+        // 新版 opencode 的消息写在 session_message / session_part，同样需要清理
+        if OpencodeSessionTable.sessionMessageTableExists(db) {
+            try exec(db, "DELETE FROM session_part")
+            try exec(db, "DELETE FROM session_message")
+        }
         try exec(db, "VACUUM")
     }
 

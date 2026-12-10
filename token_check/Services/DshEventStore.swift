@@ -59,7 +59,7 @@ final class DshEventStore {
 
         for case let url as URL in enumerator {
             let name = url.lastPathComponent
-            guard name == "session.jsonl.zstd" || name == "session.jsonl" else { continue }
+            guard Self.isSessionLogName(name) else { continue }
 
             // 目录名（session-<uuid>）作为缓存 key：解析前即可确定，不依赖日志内容
             let dirName = url.deletingLastPathComponent().lastPathComponent
@@ -205,6 +205,20 @@ final class DshEventStore {
             userMessageCount: userMessageCount,
             assistantMessageCount: assistantMessageCount
         )
+    }
+
+    /// 会话日志文件名（按文件名精确匹配，避免把同目录的 `session.lock` 等当成日志）：
+    /// - `session.jsonl` / `session.jsonl.zstd`：旧版 DSH 的明文 / 紧凑日志
+    /// - `session.v<N>.jsonl` / `session.v<N>.jsonl.zstd`：新版 DSH 带格式版本号的日志
+    ///   （例如 `session.v4.jsonl.zstd`），日志格式升级时版本号会递增，解析层做通用匹配
+    static func isSessionLogName(_ name: String) -> Bool {
+        if name == "session.jsonl" || name == "session.jsonl.zstd" { return true }
+        guard name.hasPrefix("session.v") else { return false }
+        let rest = name.dropFirst("session.v".count)
+        let digits = rest.prefix { $0.isASCII && $0.isNumber }
+        guard !digits.isEmpty else { return false }
+        let suffix = rest.dropFirst(digits.count)
+        return suffix == ".jsonl" || suffix == ".jsonl.zstd"
     }
 
     private func makeHeader(_ obj: [String: Any], sessionID: String) -> DshLogHeader {

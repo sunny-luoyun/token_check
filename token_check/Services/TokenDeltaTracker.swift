@@ -43,6 +43,8 @@ final class TokenDeltaTracker {
     // 增量处理缓存：记录上次处理到的 event rowid 和中间状态
     @Atomic var lastProcessedRowId: Int64 = 0
     @Atomic var devecoLastProcessedRowId: Int64 = 0
+    /// 新版 opencode `session_message` 聚合水位线（time_created 毫秒），0 表示尚未聚合过
+    @Atomic var sessionMessageWatermark: Int64 = 0
     @Atomic var sessionTokenCache: [String: TokenData] = [:]
     @Atomic var sessionModelCache: [String: String] = [:]
     @Atomic var pendingRbCache: [String: SessionDelta] = [:]
@@ -66,6 +68,8 @@ final class TokenDeltaTracker {
         var version: Int
         var lastProcessedRowId: Int64
         var devecoLastProcessedRowId: Int64
+        /// 新版 session_message 水位线；旧版本检查点无此字段时为 nil（首次会全量重聚合）
+        var sessionMessageWatermark: Int64?
         var rollbackRecord: RollbackRecord
         var sessionRollbacks: [String: RollbackRecord]
         var modelRollbacks: [String: TokenData]
@@ -120,6 +124,8 @@ final class TokenDeltaTracker {
 
         lastProcessedRowId = state.lastProcessedRowId
         devecoLastProcessedRowId = state.devecoLastProcessedRowId
+        // 旧版检查点无该字段（nil）→ 保持 0，首次会从 session_message 全量重聚合一次
+        sessionMessageWatermark = state.sessionMessageWatermark ?? 0
         rollbackRecord = state.rollbackRecord
         sessionRollbacks = state.sessionRollbacks
         modelRollbacks = state.modelRollbacks
@@ -170,9 +176,10 @@ final class TokenDeltaTracker {
     /// 同步构建状态快照（字典均 COW，引用拷贝 O(1)；需在 refresh 同一线程/队列上调用保证一致性）
     private func buildStateSnapshot() -> TrackerState {
         TrackerState(
-            version: 1,
+            version: 2,
             lastProcessedRowId: lastProcessedRowId,
             devecoLastProcessedRowId: devecoLastProcessedRowId,
+            sessionMessageWatermark: sessionMessageWatermark,
             rollbackRecord: rollbackRecord,
             sessionRollbacks: sessionRollbacks,
             modelRollbacks: modelRollbacks,
@@ -260,6 +267,7 @@ final class TokenDeltaTracker {
         pendingRbTimestampCache = [:]
         lastProcessedRowId = 0
         devecoLastProcessedRowId = 0
+        sessionMessageWatermark = 0
     }
 
     func refresh(db: OpaquePointer) {
@@ -538,7 +546,213 @@ final class TokenDeltaTracker {
         // 无论 opencode 是否有新事件，deveco 事件都必须独立处理
         refreshDevecoEvents()
 
+        // 新版 opencode 停写 event 表（事件溯源已迁到 session_message），
+        // event 路径会永久无增量；此处从 session_message 聚合按 message 逐条记账
+        refreshSessionMessages(db: db)
+
         savePersistedStateIfNeeded()
+    }
+
+    // MARK: - 新版 opencode：session_message 聚合路径
+
+    /// 旧 `event` 路径最后一次覆盖到的时间（毫秒）。
+    ///
+    /// **防止重复计数的关键边界**：`session_message` 是旧 `message`/`event` 的完整镜像
+    /// （实测 8-9 月逐日 token 与旧 `message` 表完全相同），若从表头全量聚合，
+    /// 历史数据会被算两遍。因此本路径只处理 `time_created > legacyEventCutoverMs` 的消息，
+    /// 即旧 event 表停写之后才产生的新数据。
+    ///
+    /// 该值取「旧 message 表最后一条 assistant 消息的时间」与「session 表最后更新时间」的较大者：
+    /// 旧 opencode 停写后，两个旧表都不再前进，因此这就是新旧口径的交界。
+    @Atomic var legacyEventCutoverMs: Int64 = 0
+
+    /// 探测旧 event/message 口径的时间交界（缓存，进程内只算一次）
+    private func legacyCutoverMs(db: OpaquePointer) -> Int64 {
+        if legacyEventCutoverMs > 0 { return legacyEventCutoverMs }
+        var cutoff: Int64 = 0
+        func maxOf(_ sql: String) {
+            var st: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_step(st) == SQLITE_ROW else { return }
+            cutoff = max(cutoff, sqlite3_column_int64(st, 0))
+        }
+        maxOf("SELECT COALESCE(MAX(time_created), 0) FROM main.message")
+        maxOf("SELECT COALESCE(MAX(time_updated), 0) FROM main.session")
+        maxOf("SELECT COALESCE(MAX(time_created), 0) FROM main.part")
+        legacyEventCutoverMs = cutoff
+        if cutoff > 0 {
+            logger.notice("旧 event/message 口径交界: \(Self.dailyDateFormatter.string(from: Date(timeIntervalSince1970: Double(cutoff) / 1000)), privacy: .public)，此后消息由 session_message 路径记账")
+        }
+        return cutoff
+    }
+
+    /// 新版 opencode 把逐次调用记账写在 `session_message`（type='assistant'，data.tokens），
+    /// 且 `event` 表不再有新行。此路径以 message 为单位累加消耗，
+    /// 与 event 路径共享同一套日/时/模型/agent/项目聚合结构。
+    ///
+    /// 增量策略：起点 = max(`sessionMessageWatermark`, 旧口径交界)，
+    /// 只处理旧 event 口径没覆盖过的新消息，避免历史数据重复计数。
+    private func refreshSessionMessages(db: OpaquePointer) {
+        guard OpencodeSessionTable.sessionMessageTableExists(db) else { return }
+
+        let cutover = legacyCutoverMs(db: db)
+
+        // 取表内最大时间戳做水位线，并判断是否回退（数据库重建/清理）
+        var maxStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db,
+            "SELECT COALESCE(MAX(time_created), 0) FROM session_message WHERE type = 'assistant'",
+            -1, &maxStmt, nil
+        ) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(maxStmt) }
+        var maxTime: Int64 = 0
+        if sqlite3_step(maxStmt) == SQLITE_ROW {
+            maxTime = sqlite3_column_int64(maxStmt, 0)
+        }
+
+        if maxTime < sessionMessageWatermark {
+            logger.notice("session_message 水位线回退（max=\(maxTime, privacy: .public) < watermark=\(self.sessionMessageWatermark, privacy: .public)），重置后重聚合")
+            resetSessionMessageState()
+        }
+
+        // 起点不得早于旧口径交界，否则会把旧 event 已统计过的历史消息重复累加
+        let startTime = max(sessionMessageWatermark, cutover)
+        guard maxTime > startTime else { return }
+
+        var sessionModels = sessionModelCache
+        var dCon = dailyConsumption
+        var dMCon = dailyModelConsumption
+        var hCon = hourlyConsumption
+        var dCost = dailyCostConsumption
+        var hCost = hourlyCostConsumption
+        var mCost = modelCostConsumption
+        var sDelta = sessionDailyDelta
+        var sActive = sessionActiveDays
+        var dActiveS = dailyActiveSessions
+        var dActiveP = dailyActiveProjects
+        var aCon = agentConsumption
+        var pCon = projectConsumption
+        var aCost = agentCostConsumption
+        var pCost = projectCostConsumption
+        var covered = coveredDates
+
+        // 只取记账必需列；content 等大字段不参与，避免全量物化
+        let sql = """
+            SELECT session_id, time_created, data,
+                   COALESCE((SELECT s.project_id FROM session_v2 s WHERE s.id = session_message.session_id), 'unknown')
+            FROM session_message
+            WHERE type = 'assistant' AND time_created > ?
+            ORDER BY time_created
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logger.error("session_message 查询失败: \(String(cString: sqlite3_errmsg(db)))")
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, startTime)
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let sessionID = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }),
+                  let dataText = sqlite3_column_text(stmt, 2).map({ String(cString: $0) }),
+                  let json = try? JSONSerialization.jsonObject(with: Data(dataText.utf8)) as? [String: Any],
+                  let tokensDict = json["tokens"] as? [String: Any]
+            else { continue }
+
+            // 只统计 model 来源的 assistant 消息（data.model 存在即模型调用）
+            guard let modelDict = json["model"] as? [String: Any],
+                  let modelId = modelDict["id"] as? String, !modelId.isEmpty
+            else { continue }
+
+            let tsMs = sqlite3_column_int64(stmt, 1)
+            guard tsMs > 0 else { continue }
+
+            let tokens = TokenData(
+                tokensInput: (tokensDict["input"] as? Int) ?? 0,
+                tokensOutput: (tokensDict["output"] as? Int) ?? 0,
+                tokensReasoning: (tokensDict["reasoning"] as? Int) ?? 0,
+                tokensCacheRead: ((tokensDict["cache"] as? [String: Any])?["read"] as? Int) ?? 0,
+                tokensCacheWrite: ((tokensDict["cache"] as? [String: Any])?["write"] as? Int) ?? 0
+            )
+            let cost = (json["cost"] as? Double) ?? 0
+            let agent = (json["agent"] as? String) ?? "unknown"
+            let projectID = sqlite3_column_text(stmt, 3).map({ String(cString: $0) }) ?? "unknown"
+
+            let providerID = modelDict["providerID"] as? String ?? "opencode"
+            let variantRaw = modelDict["variant"] as? String ?? "default"
+            let variant = variantRaw == "max" ? "default" : variantRaw
+            let modelKey = "\(providerID)/\(modelId)/\(variant)"
+            sessionModels[sessionID] = modelKey
+
+            let date = Date(timeIntervalSince1970: Double(tsMs) / 1000)
+            let dateKey = Self.dailyDateFormatter.string(from: date)
+            let hour = Calendar.current.component(.hour, from: date)
+            let hourlyKey = "\(dateKey)/\(String(format: "%02d", hour))"
+
+            // 单条 message 的 tokens 即该次调用的独立记账，直接累加（无 session 累计-差分语义）
+            guard tokens.total > 0 || cost > 0 else { continue }
+
+            covered.insert(dateKey)
+            dCon[dateKey] = (dCon[dateKey] ?? .zero) + tokens
+            hCon[hourlyKey] = (hCon[hourlyKey] ?? .zero) + tokens
+            dCost[dateKey] = (dCost[dateKey] ?? 0) + cost
+            hCost[hourlyKey] = (hCost[hourlyKey] ?? 0) + cost
+
+            var dm = dMCon[dateKey] ?? [:]
+            dm[modelKey] = (dm[modelKey] ?? .zero) + tokens
+            dMCon[dateKey] = dm
+            var mc = mCost[dateKey] ?? [:]
+            mc[modelKey] = (mc[modelKey] ?? 0) + cost
+            mCost[dateKey] = mc
+
+            var ac = aCon[dateKey] ?? [:]
+            ac[agent] = (ac[agent] ?? .zero) + tokens
+            aCon[dateKey] = ac
+            var aco = aCost[dateKey] ?? [:]
+            aco[agent] = (aco[agent] ?? 0) + cost
+            aCost[dateKey] = aco
+            var pc = pCon[dateKey] ?? [:]
+            pc[projectID] = (pc[projectID] ?? .zero) + tokens
+            pCon[dateKey] = pc
+            var pco = pCost[dateKey] ?? [:]
+            pco[projectID] = (pco[projectID] ?? 0) + cost
+            pCost[dateKey] = pco
+
+            // 会话级日增量（用于会话历史列表）
+            var sd = sDelta[sessionID] ?? [:]
+            sd[dateKey] = (sd[dateKey] ?? .zero)
+                + SessionDelta(tokens: tokens, cost: cost, summary: .zero, lastUpdated: tsMs)
+            sDelta[sessionID] = sd
+
+            sActive[sessionID] = (sActive[sessionID] ?? []).union([dateKey])
+            dActiveS[dateKey] = (dActiveS[dateKey] ?? []).union([sessionID])
+            dActiveP[dateKey] = (dActiveP[dateKey] ?? []).union([projectID])
+        }
+
+        sessionModelCache = sessionModels
+        dailyConsumption = dCon
+        dailyModelConsumption = dMCon
+        hourlyConsumption = hCon
+        dailyCostConsumption = dCost
+        hourlyCostConsumption = hCost
+        modelCostConsumption = mCost
+        sessionDailyDelta = sDelta
+        sessionActiveDays = sActive
+        dailyActiveSessions = dActiveS
+        dailyActiveProjects = dActiveP
+        agentConsumption = aCon
+        projectConsumption = pCon
+        agentCostConsumption = aCost
+        projectCostConsumption = pCost
+        coveredDates = covered
+        sessionMessageWatermark = maxTime
+    }
+
+    /// 新版路径状态重置（仅清本路径水位线，不动 event 路径的检查点）
+    private func resetSessionMessageState() {
+        sessionMessageWatermark = 0
     }
 
     private let logger = Logger(subsystem: "com.luoyun.tokencheck", category: "delta-tracker")

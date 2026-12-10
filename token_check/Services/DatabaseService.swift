@@ -57,6 +57,12 @@ final class DatabaseService {
         }
         sqlite3_busy_timeout(db, 5000)
 
+        // 新版 opencode 会话迁到 session_v2 且停写 session 表，先探测再决定读取口径
+        hasSessionV2 = OpencodeSessionTable.modernTableExists(db)
+        if !hasSessionV2 {
+            logger.notice("未找到 session_v2 表（旧版 opencode），会话统计只读 session 表")
+        }
+
         let devecoExists = AppDatabase.devecoExists
         if devecoExists {
             let attachSQL = "ATTACH DATABASE '\(AppDatabase.devecoPath)' AS deveco"
@@ -68,18 +74,18 @@ final class DatabaseService {
         }
     }
 
-    private let sessionCols = "id, project_id, parent_id, slug, directory, title, version, share_url, summary_additions, summary_deletions, summary_files, summary_diffs, revert, permission, time_created, time_updated, time_compacting, time_archived, workspace_id, path, agent, model, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, metadata"
+    private let sessionCols = OpencodeSessionTable.columns
 
+    /// 新版 opencode 的会话表是否存在（旧版无 `session_v2`，需回退为只读 `session`）
+    private var hasSessionV2 = false
+
+    /// 合并后的会话来源（主库新旧表按 id 分区合并；deveco.db 只有一个 session 表）
     private var sessionSource: String {
-        hasDeveco
-            ? "(SELECT \(sessionCols) FROM main.session UNION ALL SELECT \(sessionCols) FROM deveco.session) AS session"
-            : "session"
+        OpencodeSessionTable.source(hasDeveco: hasDeveco, hasModernTable: hasSessionV2, alias: "session")
     }
 
     private var sessionSourceAlias: String {
-        hasDeveco
-            ? "(SELECT \(sessionCols) FROM main.session UNION ALL SELECT \(sessionCols) FROM deveco.session) AS s"
-            : "session s"
+        OpencodeSessionTable.source(hasDeveco: hasDeveco, hasModernTable: hasSessionV2, alias: "s")
     }
 
     deinit {
